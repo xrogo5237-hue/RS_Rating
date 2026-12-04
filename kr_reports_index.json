@@ -1,13 +1,19 @@
 {
   "market": "KR",
-  "updated": "2026-12-04T12:07:49+09:00",
+  "updated": "2026-12-04T22:32:21+09:00",
   "latest": {
-    "date": "2026-12-03",
+    "date": "2026-12-04",
     "file": "kr_report.html",
     "url": "https://xrogo5237-hue.github.io/RS_Rating/kr_report.html",
     "raw_url": "https://raw.githubusercontent.com/xrogo5237-hue/RS_Rating/main/kr_report.html"
   },
   "reports": [
+    {
+      "date": "2026-12-04",
+      "file": "reports/kr_report_20261204.html",
+      "url": "https://xrogo5237-hue.github.io/RS_Rating/reports/kr_report_20261204.html",
+      "raw_url": "https://raw.githubusercontent.com/xrogo5237-hue/RS_Rating/main/reports/kr_report_20261204.html"
+    },
     {
       "date": "2026-12-03",
       "file": "reports/kr_report_20261203.html",
@@ -31,12 +37,6 @@
       "file": "reports/kr_report_20261127.html",
       "url": "https://xrogo5237-hue.github.io/RS_Rating/reports/kr_report_20261127.html",
       "raw_url": "https://raw.githubusercontent.com/xrogo5237-hue/RS_Rating/main/reports/kr_report_20261127.html"
-    },
-    {
-      "date": "2026-11-26",
-      "file": "reports/kr_report_20261126.html",
-      "url": "https://xrogo5237-hue.github.io/RS_Rating/reports/kr_report_20261126.html",
-      "raw_url": "https://raw.githubusercontent.com/xrogo5237-hue/RS_Rating/main/reports/kr_report_20261126.html"
     }
   ]
 }
