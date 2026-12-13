@@ -13,10 +13,96 @@ OUTPUT_FILE = "kr_result.json"
 
 print("한국 종목 리스트를 가져오는 중...")
 
-kospi = fdr.StockListing('KOSPI')[['Code', 'Name']]
-kosdaq = fdr.StockListing('KOSDAQ')[['Code', 'Name']]
-kr_list = pd.concat([kospi, kosdaq], ignore_index=True)
-kr_list = kr_list.rename(columns={'Code': 'Symbol'})
+import os
+import sys
+import requests
+
+# ---- 종목 목록 로더: KRX 점검/캐시 404 등으로 fdr.StockListing이 실패해도 다음 소스로 대체 ----
+# 순서: 1) fdr.StockListing(기존 방식)  2) fdr 캐시 CSV 직접 읽기(오늘~7일 전)
+#       3) 네이버 모바일 API  4) 저장소의 마지막 정상 스냅샷
+# 모든 소스가 실패하면 비정상 종료하며, 이 경우 kr_result.json은 쓰지 않는다(기존 파일 유지).
+SNAPSHOT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kr_listing_snapshot.csv")
+MIN_LIST = 2500     # 정상 약 2,770개
+MAX_LIST = 3500
+_CACHE_URL = ("https://raw.githubusercontent.com/FinanceData/fdr_krx_data_cache/"
+              "refs/heads/master/data/listing/krx/{d}.csv")
+_UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+
+def _norm_listing(df):
+    df = df[['Code', 'Name']].rename(columns={'Code': 'Symbol'})
+    df['Symbol'] = df['Symbol'].astype(str).str.strip().str.zfill(6)
+    return df.drop_duplicates('Symbol').reset_index(drop=True)
+
+def _from_fdr():
+    kospi = fdr.StockListing('KOSPI')[['Code', 'Name']]
+    kosdaq = fdr.StockListing('KOSDAQ')[['Code', 'Name']]
+    out = pd.concat([kospi, kosdaq], ignore_index=True)
+    return out.rename(columns={'Code': 'Symbol'}), "fdr_stocklisting"
+
+def _from_fdr_cache():
+    errs = []
+    today = datetime.now(timezone(timedelta(hours=9))).date()
+    for i in range(8):
+        d = (today - timedelta(days=i)).isoformat()
+        try:
+            df = pd.read_csv(_CACHE_URL.format(d=d), dtype={'Code': str, 'MarketId': str})
+            # KOSPI + KOSDAQ (KONEX 제외), fdr.StockListing과 같은 순서(KOSPI 먼저, KOSDAQ 다음)
+            df = pd.concat([df[df['MarketId'] == 'STK'], df[df['MarketId'] == 'KSQ']], ignore_index=True)
+            if len(df) < MIN_LIST:
+                errs.append(f"{d}: {len(df)}개")
+                continue
+            return _norm_listing(df), f"fdr_cache_direct date={d}"
+        except Exception as e:
+            errs.append(f"{d}: {type(e).__name__}")
+    raise RuntimeError("캐시 CSV 없음 (" + ", ".join(errs) + ")")
+
+def _from_naver():
+    rows = []
+    for m in ('KOSPI', 'KOSDAQ'):
+        p = 1
+        while True:
+            j = requests.get(f"https://m.stock.naver.com/api/stocks/marketValue/{m}",
+                             params={'page': p, 'pageSize': 100}, headers=_UA, timeout=30).json()
+            st = j.get('stocks', [])
+            if not st:
+                break
+            # 종목만(ETF/ETN 제외), 펀드성 'X클래스' 제외
+            rows += [(s['itemCode'], s['stockName']) for s in st
+                     if s.get('stockEndType') == 'stock' and not str(s['stockName']).endswith('클래스')]
+            if p * 100 >= j.get('totalCount', 0):
+                break
+            p += 1
+            time.sleep(0.05)
+    return _norm_listing(pd.DataFrame(rows, columns=['Code', 'Name'])), "naver_mobile_api"
+
+def _from_snapshot():
+    df = pd.read_csv(SNAPSHOT_FILE, dtype={'Symbol': str}).rename(columns={'Symbol': 'Code'})
+    return _norm_listing(df), "committed_snapshot"
+
+def load_listing():
+    errs = []
+    for fn in (_from_fdr, _from_fdr_cache, _from_naver, _from_snapshot):
+        name = fn.__name__.lstrip('_')
+        try:
+            df, src = fn()
+            if not (MIN_LIST <= len(df) <= MAX_LIST):
+                raise ValueError(f"종목 수 이상: {len(df)}개")
+        except Exception as e:
+            msg = f"{type(e).__name__}: {str(e)[:400]}".replace("\n", " ")
+            errs.append(f"{name}: {msg}")
+            print(f"[listing] 실패 source={name} -> {msg}")
+            continue
+        print(f"[listing] source={src} count={len(df)}")
+        if fn is not _from_snapshot:
+            try:
+                df.sort_values('Symbol').to_csv(SNAPSHOT_FILE, index=False, lineterminator="\n")
+            except Exception as e:
+                print(f"[listing] 스냅샷 저장 실패: {e}")
+        return df
+    print("[listing] 모든 소스 실패 - kr_result.json을 갱신하지 않습니다")
+    sys.exit(1)
+
+kr_list = load_listing()
 
 print(f"총 한국 종목 수: {len(kr_list)}개")
 
