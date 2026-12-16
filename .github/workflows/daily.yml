@@ -2,14 +2,36 @@ name: Daily RS Rating
 
 on:
   schedule:
-    # 한국시간 16:30 (평일)
+    # 한국시간 16:30 (월~금): 정시라도 한국은 애프터마켓 구간(15:30~20:30)이라 게이트가 건너뜀. 늦게 도착하면 미국 보완 / 한국 보완(20:30 이후~08:10 도착 시)
     - cron: '30 7 * * 1-5'
-    # 한국시간 다음날 07:30 (평일) - 미국 데이터용
+    # [예비] 한국시간 21:47 (월~금): 20:35 한국 정시 실행(루틴)이 실패·누락됐을 때 한국 보완. 정시 실행과 겹치지 않게 20:35보다 뒤
+    - cron: '47 12 * * 1-5'
+    # [예비] 한국시간 다음날 07:30 (화~토): 06:35 미국 정시 실행(루틴)이 실패·누락됐을 때 미국 보완, 한국도 아직 신선하지 않으면 보완(08:10 전)
     - cron: '30 22 * * 1-5'
+    # [예비] 한국시간 12:47 (화~토): 미국 보완 (한국은 장중·애프터마켓 전 구간이라 게이트가 건너뜀)
+    - cron: '47 3 * * 2-6'
   workflow_dispatch:
+    inputs:
+      market:
+        description: '실행 범위 (both=한국+미국, us=미국만, kr=한국만). 신선도 게이트와 AND 로 적용'
+        type: choice
+        options:
+          - both
+          - us
+          - kr
+        default: both
+      force:
+        description: 'true 면 신선도 게이트를 우회하고 market 범위대로 계산 (장중·애프터마켓 값이 저장될 수 있음)'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
+
+# 실행이 겹치지 않게 순서대로 처리 (진행 중인 실행은 취소하지 않음)
+concurrency:
+  group: daily-rs-rating
+  cancel-in-progress: false
 
 jobs:
   run:
@@ -24,21 +46,153 @@ jobs:
         with:
           python-version: '3.12'
 
+      # 예약 실행(schedule)과 수동 실행(workflow_dispatch) 모두: 이미 최신 거래일 데이터이거나
+      # 계산 구간이 장중·애프터마켓과 겹치면 해당 시장 계산을 건너뛴다. 수동 실행에서 force=true 면 게이트 우회.
+      # market 입력은 계산 대상 시장을 제한한다(게이트 결과와 AND).
+      # 한국 최신 기준: 대상 세션 통합 종가 확정(애프터마켓 20:00 마감, 여유 20:30) 이후 ~ 다음 거래일 09:00 개장 이전 계산.
+      - name: 최신 데이터 여부 확인 (신선도 게이트)
+        id: gate
+        env:
+          MARKET: ${{ inputs.market }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          python - <<'PY'
+          import json, os, datetime as dt
+          from zoneinfo import ZoneInfo
+
+          KST = ZoneInfo('Asia/Seoul')
+          ET = ZoneInfo('America/New_York')  # 서머타임 자동 반영
+          KR_RUN_MIN = 50   # 한국 단계 소요(최근 실행 47~49분)
+          US_RUN_MIN = 25   # 미국 단계 소요(최근 실행 20~22분)
+
+          now = dt.datetime.fromisoformat(os.environ['GATE_NOW']).replace(tzinfo=KST) if os.environ.get('GATE_NOW') else dt.datetime.now(dt.timezone.utc)
+          event = os.environ.get('GITHUB_EVENT_NAME', '')
+          market = (os.environ.get('MARKET') or 'both').strip().lower()
+          if market not in ('both', 'us', 'kr'):
+              market = 'both'
+          force = event == 'workflow_dispatch' and (os.environ.get('FORCE') or '').strip().lower() == 'true'
+          base = os.environ.get('GATE_DIR', '.')
+
+          def wd(d):
+              return d.weekday() < 5
+
+          def prev_wd(d):
+              while not wd(d):
+                  d -= dt.timedelta(days=1)
+              return d
+
+          def next_wd(d):
+              d += dt.timedelta(days=1)
+              while not wd(d):
+                  d += dt.timedelta(days=1)
+              return d
+
+          def at(d, hm, tz):
+              return dt.datetime(d.year, d.month, d.day, hm[0], hm[1], tzinfo=tz)
+
+          def in_session(t, tz, open_hm, close_hm):
+              t = t.astimezone(tz)
+              return wd(t.date()) and open_hm <= (t.hour, t.minute) < close_hm
+
+          def overlaps_kr_unsafe(a, b):
+              # [a, b] 구간이 어느 평일의 09:00~20:30 과 겹치는지 (구간은 최대 수십 분이라 날짜별로 확인)
+              d = a.astimezone(KST).date()
+              last = b.astimezone(KST).date()
+              while d <= last:
+                  if wd(d) and a < at(d, (20, 30), KST) and b >= at(d, (9, 0), KST):
+                      return True
+                  d += dt.timedelta(days=1)
+              return False
+
+          def update_time(name):
+              # 모든 행의 UpdateTime 중 가장 이른 값(KST). 읽기 실패 시 None -> 갱신 필요로 처리
+              try:
+                  with open(os.path.join(base, name), encoding='utf-8') as f:
+                      rows = json.load(f)
+                  s = min(r['UpdateTime'] for r in rows)
+                  return dt.datetime.strptime(s, '%Y-%m-%d %H:%M').replace(tzinfo=KST)
+              except Exception as e:
+                  print(f'{name}: UpdateTime 읽기 실패 -> 갱신 필요로 처리 ({type(e).__name__})')
+                  return None
+
+          def latest_session(t, tz, close_hm):
+              t = t.astimezone(tz)
+              d = t.date() if (wd(t.date()) and (t.hour, t.minute) >= close_hm) else t.date() - dt.timedelta(days=1)
+              return prev_wd(d)
+
+          def fresh_window(t, tz, open_hm, close_hm):
+              s = latest_session(t, tz, close_hm)
+              return s, at(s, close_hm, tz), at(next_wd(s), open_hm, tz)
+
+          KR_OPEN, KR_CLOSE = (9, 0), (15, 30)
+          US_OPEN, US_CLOSE = (9, 30), (16, 0)
+
+          # 한국: UpdateTime 은 계산 '종료' 시각. 20:30 이전에 시작한 계산(약 50분)이 20:30 이후에 끝났을 수 있으므로
+          # 신선 구간의 시작을 20:30 + 한국 단계 소요(50분) = 21:20 으로 잡는다.
+          # 기준 세션은 20:30 부터 바뀐다(통합 종가 확정). 신선 판정 시작은 21:20.
+          kr_s = latest_session(now, KST, (20, 30))
+          kr_lo, kr_hi = at(kr_s, (21, 20), KST), at(next_wd(kr_s), KR_OPEN, KST)
+          us_s, us_lo, us_hi = fresh_window(now, ET, US_OPEN, US_CLOSE)
+          kr_ut, us_ut = update_time('kr_result.json'), update_time('us_result.json')
+          kr_fresh = kr_ut is not None and kr_lo <= kr_ut < kr_hi
+          us_fresh = us_ut is not None and us_lo <= us_ut < us_hi
+
+          want_kr = market in ('both', 'kr')
+          want_us = market in ('both', 'us')
+
+          # 한국: 계산 시작~종료 구간이 평일 09:00~20:30 과 겹치면 안 된다 (08:10 이후 시작하면 09:00 개장과 겹침)
+          kr_blocked = overlaps_kr_unsafe(now, now + dt.timedelta(minutes=KR_RUN_MIN))
+          gate_kr = (not kr_fresh) and (not kr_blocked)
+          run_kr = want_kr and (force or gate_kr)
+          # 미국 단계는 한국 단계가 끝난 뒤에 시작한다
+          us_start = now + dt.timedelta(minutes=KR_RUN_MIN if run_kr else 0)
+          us_blocked = any(in_session(x, ET, US_OPEN, US_CLOSE) for x in (us_start, us_start + dt.timedelta(minutes=US_RUN_MIN)))
+          gate_us = (not us_fresh) and (not us_blocked)
+          run_us = want_us and (force or gate_us)
+
+          f = lambda t: t.astimezone(KST).strftime('%m-%d %H:%M')
+          lines = [
+              f'event={event} market={market} force={force} now(KST)={f(now)}',
+              f'KR: 기준 세션 {kr_s} / 최신 구간 {f(kr_lo)}~{f(kr_hi)} KST / 파일 UpdateTime={kr_ut and f(kr_ut)} / 최신={kr_fresh} / 시간차단={kr_blocked} / 대상={want_kr} -> 계산={run_kr}',
+              f'US: 기준 세션 {us_s} / 최신 구간 {f(us_lo)}~{f(us_hi)} KST / 파일 UpdateTime={us_ut and f(us_ut)} / 최신={us_fresh} / 장중차단={us_blocked} / 대상={want_us} -> 계산={run_us}',
+          ]
+          print('\n'.join(lines))
+          out = os.environ.get('GITHUB_OUTPUT')
+          if out:
+              with open(out, 'a') as fh:
+                  fh.write(f'run_kr={str(run_kr).lower()}\nrun_us={str(run_us).lower()}\nneed_run={str(run_kr or run_us).lower()}\n')
+          summ = os.environ.get('GITHUB_STEP_SUMMARY')
+          if summ:
+              with open(summ, 'a') as fh:
+                  fh.write('### 데이터 갱신 확인\n\n' + '\n\n'.join(lines) + '\n')
+          PY
+
       - name: 라이브러리 설치
+        if: steps.gate.outputs.need_run == 'true'
         run: |
           pip install pandas numpy finance-datareader tqdm
 
       - name: 한국 주식 계산
+        if: steps.gate.outputs.run_kr == 'true'
         run: python RS_Rating_KR.py
         continue-on-error: true
 
       - name: 미국 주식 계산
+        if: steps.gate.outputs.run_us == 'true'
         run: python RS_Rating_US.py
 
       - name: 결과 파일 커밋
+        if: steps.gate.outputs.need_run == 'true'
         run: |
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action"
-          git add kr_result.json us_result.json
+          git add kr_result.json us_result.json kr_listing_snapshot.csv
           git diff --staged --quiet || git commit -m "Update RS Rating data"
-          git push
+          # 계산하는 동안 다른 곳에서 main에 커밋이 들어올 수 있으므로 rebase 후 push (1회 재시도)
+          for i in 1 2; do
+            git pull --rebase --autostash origin main && git push origin HEAD:main && exit 0
+            echo "push 실패 (시도 $i) - 재시도"
+            git rebase --abort 2>/dev/null || true
+            sleep 10
+          done
+          exit 1
