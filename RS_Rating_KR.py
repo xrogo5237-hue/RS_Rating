@@ -11,10 +11,31 @@ LOOKBACK_DAYS = 400
 MIN_DAYS = 252
 OUTPUT_FILE = "kr_result.json"
 
+# ---- 결과 행 수 보호 (제안) ----
+MIN_ROWS_ABS = 480          # 결과(RS 80 이상) 행 수 절대 하한. 과거 정상본 최소 513
+MIN_ROWS_RATIO = 0.90       # 직전 커밋본 대비 하한
+PREV_HEALTHY_MIN = 480      # 직전 커밋본이 이 값 이상일 때만 비율 검사
+
+def previous_row_count(path):
+    try:
+        with open(path, encoding='utf-8') as f:
+            return len(json.load(f))
+    except Exception:
+        return None
+
+def row_guard(new_count, prev_count, abs_min=MIN_ROWS_ABS, ratio=MIN_ROWS_RATIO, prev_healthy_min=PREV_HEALTHY_MIN):
+    problems = []
+    if new_count < abs_min:
+        problems.append(f"결과 행 수 {new_count} < 절대 하한 {abs_min}")
+    if prev_count is not None and prev_count >= prev_healthy_min and new_count < prev_count * ratio:
+        problems.append(f"결과 행 수 {new_count} < 직전 커밋본 {prev_count} 의 {ratio:.0%} ({prev_count * ratio:.1f})")
+    return problems
+
 print("한국 종목 리스트를 가져오는 중...")
 
 import os
 import sys
+import json
 import requests
 
 # ---- 종목 목록 로더: KRX 점검/캐시 404 등으로 fdr.StockListing이 실패해도 다음 소스로 대체 ----
@@ -156,7 +177,8 @@ for idx, row in tqdm(kr_list.iterrows(), total=len(kr_list)):
     time.sleep(0.03)
 
 if len(results) == 0:
-    print("계산된 종목이 없습니다.")
+    print("오류: 계산된 종목이 없습니다. kr_result.json 을 덮어쓰지 않습니다 (기존 파일 유지).")
+    sys.exit(1)
 else:
     df_result = pd.DataFrame(results)
     
@@ -171,9 +193,19 @@ else:
     update_time = datetime.now(KST).strftime('%Y-%m-%d %H:%M')
     df_result['UpdateTime'] = update_time
     
-    df_result.to_json(OUTPUT_FILE, orient='records', force_ascii=False)
+    prev = previous_row_count(OUTPUT_FILE)
+    problems = row_guard(len(df_result), prev)
+    if problems:
+        print(f"\n오류: 데이터 품질 검사 실패 - {OUTPUT_FILE} 을 덮어쓰지 않습니다 (기존 파일 유지, 직전 커밋본 {prev}행).")
+        for p in problems:
+            print("  - " + p)
+        sys.exit(1)
+
+    tmp_file = OUTPUT_FILE + ".tmp"
+    df_result.to_json(tmp_file, orient='records', force_ascii=False)
+    os.replace(tmp_file, OUTPUT_FILE)
     
-    print(f"\n완료! 80점 이상 {len(df_result)}개 종목 저장됨")
+    print(f"\n완료! 80점 이상 {len(df_result)}개 종목 저장됨 (직전 커밋본 {prev}행)")
     print(f"결과 파일: {OUTPUT_FILE}")
     print("\n상위 10개:")
     print(df_result.head(10).to_string(index=False))

@@ -115,6 +115,17 @@ jobs:
                   print(f'{name}: UpdateTime 읽기 실패 -> 갱신 필요로 처리 ({type(e).__name__})')
                   return None
 
+          # 행 수 검사 (제안): 결과 파일 행 수가 하한 미만이면 UpdateTime 이 최신이어도 '최신 아님'으로 보고 다시 계산한다.
+          # 하한 근거: 과거 정상본 최소 US 587 / KR 513, 사고 사례 US 368(12/12) 348(11/20) 24(12/16).
+          MIN_ROWS = {'kr_result.json': 480, 'us_result.json': 500}
+
+          def row_count(name):
+              try:
+                  with open(os.path.join(base, name), encoding='utf-8') as f:
+                      return len(json.load(f))
+              except Exception:
+                  return None
+
           def latest_session(t, tz, close_hm):
               t = t.astimezone(tz)
               d = t.date() if (wd(t.date()) and (t.hour, t.minute) >= close_hm) else t.date() - dt.timedelta(days=1)
@@ -134,8 +145,11 @@ jobs:
           kr_lo, kr_hi = at(kr_s, (21, 20), KST), at(next_wd(kr_s), KR_OPEN, KST)
           us_s, us_lo, us_hi = fresh_window(now, ET, US_OPEN, US_CLOSE)
           kr_ut, us_ut = update_time('kr_result.json'), update_time('us_result.json')
-          kr_fresh = kr_ut is not None and kr_lo <= kr_ut < kr_hi
-          us_fresh = us_ut is not None and us_lo <= us_ut < us_hi
+          kr_n, us_n = row_count('kr_result.json'), row_count('us_result.json')
+          kr_rows_ok = kr_n is not None and kr_n >= MIN_ROWS['kr_result.json']
+          us_rows_ok = us_n is not None and us_n >= MIN_ROWS['us_result.json']
+          kr_fresh = kr_ut is not None and kr_lo <= kr_ut < kr_hi and kr_rows_ok
+          us_fresh = us_ut is not None and us_lo <= us_ut < us_hi and us_rows_ok
 
           want_kr = market in ('both', 'kr')
           want_us = market in ('both', 'us')
@@ -153,8 +167,8 @@ jobs:
           f = lambda t: t.astimezone(KST).strftime('%m-%d %H:%M')
           lines = [
               f'event={event} market={market} force={force} now(KST)={f(now)}',
-              f'KR: 기준 세션 {kr_s} / 최신 구간 {f(kr_lo)}~{f(kr_hi)} KST / 파일 UpdateTime={kr_ut and f(kr_ut)} / 최신={kr_fresh} / 시간차단={kr_blocked} / 대상={want_kr} -> 계산={run_kr}',
-              f'US: 기준 세션 {us_s} / 최신 구간 {f(us_lo)}~{f(us_hi)} KST / 파일 UpdateTime={us_ut and f(us_ut)} / 최신={us_fresh} / 장중차단={us_blocked} / 대상={want_us} -> 계산={run_us}',
+              f'KR: 기준 세션 {kr_s} / 최신 구간 {f(kr_lo)}~{f(kr_hi)} KST / 파일 UpdateTime={kr_ut and f(kr_ut)} / 행수={kr_n}(하한 {MIN_ROWS["kr_result.json"]}, 충족={kr_rows_ok}) / 최신={kr_fresh} / 시간차단={kr_blocked} / 대상={want_kr} -> 계산={run_kr}',
+              f'US: 기준 세션 {us_s} / 최신 구간 {f(us_lo)}~{f(us_hi)} KST / 파일 UpdateTime={us_ut and f(us_ut)} / 행수={us_n}(하한 {MIN_ROWS["us_result.json"]}, 충족={us_rows_ok}) / 최신={us_fresh} / 장중차단={us_blocked} / 대상={want_us} -> 계산={run_us}',
           ]
           print('\n'.join(lines))
           out = os.environ.get('GITHUB_OUTPUT')
@@ -171,22 +185,108 @@ jobs:
         if: steps.gate.outputs.need_run == 'true'
         run: |
           pip install pandas numpy finance-datareader tqdm
+          # (제안) 미국 휴장일 판정용. 설치 실패해도 스크립트의 내장 휴장일 목록(2026~2027)으로 동작
+          pip install pandas_market_calendars || echo "::warning::pandas_market_calendars 설치 실패 - 내장 휴장일 목록 사용"
 
       - name: 한국 주식 계산
+        id: kr
         if: steps.gate.outputs.run_kr == 'true'
         run: python RS_Rating_KR.py
         continue-on-error: true
 
+      # (제안) 미국 단계가 품질 검사로 실패(exit 1)해도 커밋 단계로 넘어가, 정상인 한국 결과는 커밋되게 한다.
+      # 실패 사실은 마지막 '품질 검사 결과 확인' 단계에서 작업을 실패로 표시한다.
       - name: 미국 주식 계산
+        id: us
         if: steps.gate.outputs.run_us == 'true'
         run: python RS_Rating_US.py
+        continue-on-error: true
 
       - name: 결과 파일 커밋
+        id: commit
         if: steps.gate.outputs.need_run == 'true'
+        env:
+          RUN_KR: ${{ steps.gate.outputs.run_kr }}
+          RUN_US: ${{ steps.gate.outputs.run_us }}
+          KR_OUTCOME: ${{ steps.kr.outcome }}
+          US_OUTCOME: ${{ steps.us.outcome }}
         run: |
+          # (제안) 시장별로 따로 판단해, 자기 단계가 성공했고 HEAD 대비 행 수 검사를 통과한 결과 파일만 커밋한다.
+          # 실패한 시장의 파일은 HEAD 내용으로 되돌린다(다른 시장의 정상 결과는 그대로 커밋).
+          python - <<'PY'
+          import json, os, subprocess, sys
+          MIN_ROWS = {'kr_result.json': 480, 'us_result.json': 500}
+          RATIO = 0.90
+          env = os.environ
+          refused = []
+
+          def out(k, v):
+              p = env.get('GITHUB_OUTPUT')
+              if p:
+                  with open(p, 'a') as fh:
+                      fh.write(f'{k}={v}\n')
+
+          def restore(name):
+              subprocess.run(['git', 'checkout', 'HEAD', '--', name], check=False)
+
+          ok = {}
+          for mk, name in (('kr', 'kr_result.json'), ('us', 'us_result.json')):
+              run = (env.get(f'RUN_{mk.upper()}') or '').strip().lower() == 'true'
+              outcome = (env.get(f'{mk.upper()}_OUTCOME') or '').strip().lower()
+              if not run:
+                  ok[mk] = False
+                  print(f'{name}: 이번 실행에서 계산하지 않음 -> 커밋 대상 아님')
+                  continue
+              if outcome != 'success':
+                  ok[mk] = False
+                  refused.append(f'{name}: 계산 단계 결과={outcome or "unknown"} (품질 검사 실패 또는 오류) -> 커밋하지 않고 HEAD 내용 유지')
+                  restore(name)
+                  continue
+              try:
+                  new = len(json.load(open(name, encoding='utf-8')))
+              except Exception as e:
+                  ok[mk] = False
+                  refused.append(f'{name}: 읽기 실패 ({type(e).__name__}) -> 커밋하지 않음')
+                  restore(name)
+                  continue
+              try:
+                  prev = len(json.loads(subprocess.check_output(['git', 'show', f'HEAD:{name}'], text=True)))
+              except Exception:
+                  prev = None
+              floor = MIN_ROWS[name]
+              msg = f'{name}: 새 파일 {new}행 / 직전 커밋본 {prev}행'
+              if new < floor:
+                  bad = msg + f' -> 절대 하한 {floor} 미만'
+              elif prev is not None and prev >= floor and new < prev * RATIO:
+                  bad = msg + f' -> 직전 커밋본의 {RATIO:.0%} 미만'
+              else:
+                  bad = None
+              if bad:
+                  ok[mk] = False
+                  refused.append(bad + ' -> 커밋하지 않고 HEAD 내용 유지')
+                  restore(name)
+              else:
+                  ok[mk] = True
+                  print(msg + ' -> 통과')
+
+          add = []
+          if ok.get('kr'):
+              add += ['kr_result.json', 'kr_listing_snapshot.csv']
+          if ok.get('us'):
+              add += ['us_result.json']
+          with open('commit_add_list.txt', 'w') as fh:
+              fh.write('\n'.join(add) + ('\n' if add else ''))
+          print('커밋 대상:', ', '.join(add) if add else '없음')
+          for r in refused:
+              print('::error::' + r)
+          out('refused', 'true' if refused else 'false')
+          PY
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action"
-          git add kr_result.json us_result.json kr_listing_snapshot.csv
+          if [ -s commit_add_list.txt ]; then
+            git add -- $(cat commit_add_list.txt)
+          fi
+          rm -f commit_add_list.txt
           git diff --staged --quiet || git commit -m "Update RS Rating data"
           # 계산하는 동안 다른 곳에서 main에 커밋이 들어올 수 있으므로 rebase 후 push (1회 재시도)
           for i in 1 2; do
@@ -196,3 +296,18 @@ jobs:
             sleep 10
           done
           exit 1
+
+      # (제안) 품질 검사 실패나 커밋 제외가 있으면 작업을 실패로 표시해 Actions 화면에서 바로 보이게 한다.
+      - name: 품질 검사 결과 확인
+        if: steps.gate.outputs.need_run == 'true'
+        env:
+          KR_OUTCOME: ${{ steps.kr.outcome }}
+          US_OUTCOME: ${{ steps.us.outcome }}
+          REFUSED: ${{ steps.commit.outputs.refused }}
+        run: |
+          fail=0
+          if [ "$KR_OUTCOME" = "failure" ]; then echo "::error::한국 단계 실패 - kr_result.json 은 이전 커밋본 유지"; fail=1; fi
+          if [ "$US_OUTCOME" = "failure" ]; then echo "::error::미국 단계 실패 - us_result.json 은 이전 커밋본 유지"; fail=1; fi
+          if [ "$REFUSED" = "true" ]; then echo "::error::커밋 단계에서 제외된 결과 파일이 있음 (위 로그 참고)"; fail=1; fi
+          if [ "$fail" = "1" ]; then exit 1; fi
+          echo "품질 검사 통과"
