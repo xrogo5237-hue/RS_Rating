@@ -28,6 +28,8 @@ MIN_ROWS_RATIO = 0.90       # 직전 커밋본 대비 하한
 PREV_HEALTHY_MIN = 500      # 직전 커밋본이 이 값 이상일 때만 비율 검사 (이미 깨진 파일 기준으로 복구를 막지 않기 위해)
 MAX_REF_MISMATCH_FRAC = 0.02  # 마지막 봉 날짜가 기준 세션과 다른(이전 날짜) 계산 종목 비율 상한
 MAX_LAST_NAN_FRAC = 0.02   # 마지막 봉 Close 가 NaN 이었던 종목 중 보정 실패(직전 봉으로 계산) 비율 상한
+MAX_DROP_COMPUTED_FRAC = 0.02  # 보정 실패 종목 수 / 계산 성공 종목 수 상한 (분모를 '빈 종목 수'가 아니라 '계산 종목 수'로)
+MAX_BLANK_CARRY_FRAC = 0.10    # 거래 없는 빈 봉을 직전 종가로 이어 채운 종목 / 계산 성공 종목 수 상한 (대량 빈 봉 사고 방지)
 FALLBACK_TOL = 0.01         # 두 대체 소스 종가 허용 차이($)
 HTTP_TIMEOUT = 20
 WORKERS = 4                 # 동시 처리 스레드 수 (환경변수 RS_WORKERS 로 변경 가능)
@@ -45,6 +47,7 @@ stats = {
 _lock = threading.RLock()
 fill_log = []      # (symbol, date, value, yahoo_meta, second)
 drop_log = []      # (symbol, date, reason)
+blank_carry_log = []  # 거래 없는 빈 봉을 직전 종가로 채운 (symbol, date)
 last_dates = []    # 계산에 실제 사용된 마지막 봉 날짜
 
 
@@ -206,6 +209,26 @@ def verified_close(symbol, day, kind='stock', blank=False, prev_close=None):
     return None, f'yahoo_meta_date_mismatch({pdate})'
 
 
+def nasdaq_latest_before(symbol, day, assetclass='stocks'):
+    """Nasdaq historical 에서 day 보다 이전의 가장 최근 행 (종가, 날짜). 없으면 (None, None)."""
+    s = urllib.parse.quote(str(symbol).replace(' ', '.').replace('/', '.').replace('-', '.'))
+    frm = (day - timedelta(days=10)).isoformat()
+    url = f"https://api.nasdaq.com/api/quote/{s}/historical?assetclass={assetclass}&fromdate={frm}&todate={day.isoformat()}&limit=20"
+    d = _get_json(url, {'User-Agent': 'Mozilla/5.0', 'Accept': 'application/json'})
+    rows = (((d.get('data') or {}).get('tradesTable') or {}).get('rows')) or []
+    best = (None, None)
+    for r in rows:
+        try:
+            rd = datetime.strptime(r['date'], '%m/%d/%Y').date()
+        except Exception:
+            continue
+        if rd < day and (best[1] is None or rd > best[1]):
+            c = _num(r.get('close'))
+            if c is not None:
+                best = (c, rd)
+    return best
+
+
 def repair_last_close(df, symbol, kind='stock'):
     """마지막 봉 Close 가 NaN 이면 검증된 대체 종가로 채우고, 실패하면 그 봉을 버린다(NaN 은 절대 사용하지 않음).
     반환: (df, 상태)  상태: 'ok' | 'filled' | 'dropped'
@@ -235,6 +258,25 @@ def repair_last_close(df, symbol, kind='stock'):
         with _lock:
             fill_log.append((symbol, day.isoformat(), float(val), why))
         return df, 'filled'
+    # 거래 없는 빈 봉: Nasdaq 에 해당일 행이 없고, Nasdaq 의 최근 행이 직전 봉 날짜이며 그 종가가 직전 봉 종가와 같으면
+    # 그날 종가 = 직전 종가 로 보고 채운다 (날짜는 해당일 그대로 유지).
+    if blank and prev_close is not None and why.split('(')[0] == 'nasdaq_missing':
+        try:
+            lq, ld = nasdaq_latest_before(symbol, day)
+        except Exception:
+            lq, ld = None, None
+        prev_day = pd.Timestamp(df.index[-2]).date() if len(df) >= 2 else None
+        if lq is not None and ld == prev_day and abs(lq - prev_close) <= FALLBACK_TOL + 1e-9:
+            df = df.copy()
+            df.iloc[-1, df.columns.get_loc('Close')] = float(prev_close)
+            if 'Adj Close' in df.columns and pd.isna(df['Adj Close'].iloc[-1]):
+                df.iloc[-1, df.columns.get_loc('Adj Close')] = float(prev_close)
+            with _lock:
+                stats['last_nan_filled'] += 1
+                stats['blank_carried'] = stats.get('blank_carried', 0) + 1
+                blank_carry_log.append((symbol, day.isoformat()))
+                fill_log.append((symbol, day.isoformat(), float(prev_close), f'blank_no_trade_carry(nasdaq_latest={lq}@{ld})'))
+            return df, 'carried'
     with _lock:
         stats['last_nan_dropped'] += 1
     with _lock:
@@ -417,7 +459,7 @@ def expected_session(now_utc=None):
     return d
 
 
-def date_guard(dates, dropped, last_nan, expected=None):
+def date_guard(dates, dropped, last_nan, expected=None, computed=None, carried=0):
     """계산에 쓰인 마지막 봉 날짜가 기준 세션보다 이전인 종목이 많으면 문제.
     기준 세션 = max(마지막 봉 날짜의 최빈값, 달력상 최근 마감 세션).
     최빈값만 쓰면 대부분 종목이 전일 봉으로 계산된 경우(최빈값=전일)를 놓치므로 달력 기준을 함께 본다."""
@@ -431,9 +473,25 @@ def date_guard(dates, dropped, last_nan, expected=None):
         print(f"기준 세션 {ref} (최빈 날짜 {mode}, 달력 기준 {exp}): 이전 날짜로 계산된 종목 {stale}/{len(dates)} ({frac:.1%})")
         if frac > MAX_REF_MISMATCH_FRAC:
             problems.append(f"기준 세션 {ref} 보다 이전 날짜로 계산된 종목 비율 {frac:.1%} > {MAX_REF_MISMATCH_FRAC:.0%}")
-    if last_nan and dropped / last_nan > MAX_LAST_NAN_FRAC and dropped > 5:
-        problems.append(f"마지막 봉 Close NaN {last_nan}개 중 보정 실패 {dropped}개 > {MAX_LAST_NAN_FRAC:.0%}")
+    n = computed if computed else len(dates)
+    if n and dropped > 5 and dropped / n > MAX_DROP_COMPUTED_FRAC:
+        problems.append(f"마지막 봉 Close NaN 보정 실패 {dropped}개 / 계산 성공 {n}개 = {dropped / n:.1%} > {MAX_DROP_COMPUTED_FRAC:.0%}")
+    if n and carried > 5 and carried / n > MAX_BLANK_CARRY_FRAC:
+        problems.append(f"거래 없는 빈 봉을 직전 종가로 채운 종목 {carried}개 / 계산 성공 {n}개 = {carried / n:.1%} > {MAX_BLANK_CARRY_FRAC:.0%}")
     return problems
+
+
+def exclude_carried_from_output(df_top, carry_log):
+    """거래 없는 빈 봉을 직전 종가로 이어 채운 종목을 최종 저장 목록에서만 제외한다.
+    RS_Rating(백분위)은 이 함수 호출 전에 이어 채운 종목을 포함한 전체 계산 종목으로 이미 매겨져 있으므로,
+    나머지 종목의 RS 값은 이어 채운 종목을 순위에 포함한 값 그대로 유지된다.
+    df_top: RS 80 이상으로 거른 결과. carry_log: blank_carry_log [(symbol, date), ...].
+    반환: (저장할 결과, 제외된 행)"""
+    carried = {s for s, _ in carry_log}
+    if len(df_top) == 0 or not carried:
+        return df_top, df_top.iloc[0:0]
+    mask = df_top['Symbol'].isin(carried)
+    return df_top[~mask], df_top[mask]
 
 
 def main():
@@ -518,13 +576,18 @@ def main():
         df_result = df_result.sort_values('RS_Raw', ascending=False)
         df_result = df_result[df_result['RS_Rating'] >= 80]
 
+        df_result, excluded_carried = exclude_carried_from_output(df_result, blank_carry_log)
+        print(f"\n거래 없는 빈 봉 이어 채움 {len({s for s, _ in blank_carry_log})}개 (순위 계산에는 포함) -> RS 80 이상 저장 목록에서 제외 {len(excluded_carried)}개, 제외 후 {len(df_result)}개")
+        for _, r in excluded_carried.iterrows():
+            print(f"  [목록 제외] {r['Symbol']} {r['Name']} RS_Rating={int(r['RS_Rating'])} RS_Raw={r['RS_Raw']:.3f} (거래 없는 빈 봉, 직전 종가로 이어 채움)")
+
     if limit > 0:
         print(f"[테스트] RS_LIMIT={limit}: 표본 실행이므로 저장하지 않습니다. 80점 이상 {len(df_result)}개")
         return 0
 
     prev = previous_row_count(OUTPUT_FILE)
     problems += row_guard(len(df_result), prev)
-    problems += date_guard(last_dates, stats['last_nan_dropped'], stats['last_nan'])
+    problems += date_guard(last_dates, stats['last_nan_dropped'], stats['last_nan'], computed=stats['computed'], carried=stats.get('blank_carried', 0))
 
     if problems:
         print(f"\n오류: 데이터 품질 검사 실패 - {OUTPUT_FILE} 을 덮어쓰지 않습니다 (기존 파일 유지, 직전 커밋본 {prev}행).")
