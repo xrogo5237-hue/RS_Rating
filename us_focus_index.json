@@ -1,13 +1,19 @@
 {
   "market": "US",
-  "updated": "2026-12-16T06:19:21+09:00",
+  "updated": "2026-12-16T15:51:00+09:00",
   "latest": {
-    "date": "2026-12-14",
+    "date": "2026-12-15",
     "file": "us_focus.html",
     "url": "https://xrogo5237-hue.github.io/RS_Rating/us_focus.html",
     "raw_url": "https://raw.githubusercontent.com/xrogo5237-hue/RS_Rating/main/us_focus.html"
   },
   "reports": [
+    {
+      "date": "2026-12-15",
+      "file": "reports/us_focus_20261215.html",
+      "url": "https://xrogo5237-hue.github.io/RS_Rating/reports/us_focus_20261215.html",
+      "raw_url": "https://raw.githubusercontent.com/xrogo5237-hue/RS_Rating/main/reports/us_focus_20261215.html"
+    },
     {
       "date": "2026-12-14",
       "file": "reports/us_focus_20261214.html",
