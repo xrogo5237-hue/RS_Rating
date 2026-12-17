@@ -1,13 +1,19 @@
 {
   "market": "KR",
-  "updated": "2026-12-17T08:58:02+09:00",
+  "updated": "2026-12-18T07:52:43+09:00",
   "latest": {
-    "date": "2026-12-16",
+    "date": "2026-12-17",
     "file": "kr_focus.html",
     "url": "https://xrogo5237-hue.github.io/RS_Rating/kr_focus.html",
     "raw_url": "https://raw.githubusercontent.com/xrogo5237-hue/RS_Rating/main/kr_focus.html"
   },
   "reports": [
+    {
+      "date": "2026-12-17",
+      "file": "reports/kr_focus_20261217.html",
+      "url": "https://xrogo5237-hue.github.io/RS_Rating/reports/kr_focus_20261217.html",
+      "raw_url": "https://raw.githubusercontent.com/xrogo5237-hue/RS_Rating/main/reports/kr_focus_20261217.html"
+    },
     {
       "date": "2026-12-16",
       "file": "reports/kr_focus_20261216.html",
